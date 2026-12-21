@@ -20,12 +20,16 @@ Usage:
     python shift_srt.py "20261004 주일예배.m4a" sermon.srt --cuts 2
 
 Progress is logged to stderr; the result is printed to stdout.
-Exit codes: 0 = done, 1 = could not align / fewer cuts found than expected
+--video URL skips the title search and uses that video.
+
+Exit codes: 3 = the short video was not found on the channel (yet), so retry later;
+0 = done, 1 = could not align / fewer cuts found than expected
 (an SRT is still written in the latter case), 2 = error.
 """
 import argparse
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -35,7 +39,7 @@ from scipy.signal import fftconvolve
 
 from find_timestamp import (
     CHANNEL_URL, CLIP_DURATION, MIN_CONFIDENCE, SAMPLE_RATE, FinderError,
-    date_title_patterns, download_youtube_audio, extract_date, hms_to_seconds,
+    date_title_patterns, download_youtube_audio, extract_date, get_subprocess_env, hms_to_seconds,
     list_channel_videos, load_audio, log, search_windows, seconds_to_hms, watch_url,
 )
 
@@ -52,29 +56,57 @@ MIN_RHO = 0.5                    # normalised correlation needed to trust a step
 
 # ── YouTube short-clip search ────────────────────────────────────────────────
 
+def date_title_regex(date: str) -> str:
+    """
+    Regex for `date` (YYYYMMDD) in any of the usual title spellings: zero padding
+    optional, 2- or 4-digit year, - . / separators, Korean 년/월/일, month names.
+    """
+    y, m, d = int(date[0:4]), int(date[4:6]), int(date[6:8])
+    year = rf"(?:{y // 100})?{y % 100:02d}"
+    sep = r"\s*[-./]\s*"
+    spellings = [
+        rf"{year}{sep}0?{m}{sep}0?{d}",
+        rf"0?{m}{sep}0?{d}{sep}{year}",
+        rf"{y}\s*년\s*0?{m}\s*월\s*0?{d}\s*일",
+        date,
+        *(re.escape(p) for p in date_title_patterns(date)),
+    ]
+    return rf"(?<!\d)(?:{'|'.join(spellings)})(?!\d)"
+
+
 def find_short_clip_video(date: str) -> dict | None:
     """
     Find the edited short video for `date` on the channel's Videos tab. Titles look
     like "2026-10-04 [series ...] ..."; the date followed by '[' is the strongest
-    signal, praise/live/worship uploads are excluded.
+    signal. Praise and worship-service uploads of the same day are never returned,
+    so None means the sermon video is not up (or is titled unrecognisably).
     """
-    patterns = date_title_patterns(date)
-    bracket = [re.compile(rf"{re.escape(p)}\s*\[") for p in patterns]
-    videos = list_channel_videos(f"{CHANNEL_URL}/videos")
+    dated = date_title_regex(date)
+    bracket = rf"{dated}\s*(?:\([^)]*\)\s*)?\["
+    videos = [v for v in list_channel_videos(f"{CHANNEL_URL}/videos")
+              if not any(w in v["title"] for w in ("Live recording", "Live Worship", "찬양실황", "Praise Live"))]
 
     for v in videos:
-        t = v["title"]
-        if any(r.search(t) for r in bracket) and not any(w in t for w in ("Live recording", "찬양", "Praise")):
+        if re.search(bracket, v["title"]):
             return v
-
-    matched = []
     for v in videos:
         t = v["title"]
-        if any(p in t for p in patterns):
-            if not any(w in t for w in ("Live recording", "Praise", "찬양", "예배", "기도회")):
-                return v
-            matched.append(v)
-    return matched[0] if matched else None
+        if re.search(dated, t) and not any(w in t for w in ("Praise", "찬양", "예배", "기도회", "집회")):
+            return v
+    return None
+
+
+def describe_video(url: str) -> dict:
+    """Title and id of a video the user named, in the same shape as the channel listing."""
+    cmd = [sys.executable, "-m", "yt_dlp", "--skip-download", "--no-playlist",
+           "--encoding", "utf-8", "--extractor-args", "youtube:lang=ko",
+           "--print", "%(id)s %(title)s", url]
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", env=get_subprocess_env())
+    if result.returncode != 0 or not result.stdout.strip():
+        raise FinderError(f"yt-dlp could not read {url}: {result.stderr.strip()[-300:]}")
+    video_id, _, title = result.stdout.strip().splitlines()[0].partition(" ")
+    return {"videoId": video_id, "title": title}
 
 
 # ── Cut detection ────────────────────────────────────────────────────────────
@@ -366,7 +398,7 @@ def _cuts_arg(value: str) -> int | None:
 
 
 def run(m4a_path: str, srt_path: str, n_cuts: int | None, out_path: str | None,
-        window_start: float, min_confidence: float) -> int:
+        window_start: float, min_confidence: float, video_arg: str | None = None) -> int:
     for p in (m4a_path, srt_path):
         if not os.path.isfile(p):
             raise FinderError(f"File not found: {p}")
@@ -381,10 +413,12 @@ def run(m4a_path: str, srt_path: str, n_cuts: int | None, out_path: str | None,
     full = load_audio(m4a_path)
     log(f"✅  Full audio loaded ({seconds_to_hms(len(full) / SAMPLE_RATE)}).")
 
-    log(f"🔎  Searching YouTube for the short video of {date[0:4]}-{date[4:6]}-{date[6:8]}…")
-    video = find_short_clip_video(date)
+    log(f"🔎  Looking up the short video of {date[0:4]}-{date[4:6]}-{date[6:8]}…")
+    video = describe_video(video_arg) if video_arg else find_short_clip_video(date)
     if not video:
-        raise FinderError(f"No short video with the date {date} in its title was found on {CHANNEL_URL}.")
+        log(f"⏳  No short video with the date {date} in its title was found on {CHANNEL_URL} yet. "
+            "If it is up under another title, pass --video URL.")
+        return 3
     video_url = watch_url(video["videoId"])
     log(f"✅  Matched video: {video['title']}  ({video_url})")
 
@@ -449,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Number of cuts to expect in the short video (0 = a single shift), "
                              "or 'auto' to apply every cut found.")
     parser.add_argument("--out", metavar="PATH", help="Output SRT (default: <srt>_shifted.srt).")
+    parser.add_argument("--video", metavar="URL", help="Use this short video instead of searching by title date.")
     parser.add_argument("--window-start", type=_hms_arg, default=DEFAULT_WINDOW_START, metavar="HH:MM:SS",
                         help="Start of the default window searched for the video's opening (default 00:10:00).")
     parser.add_argument("--min-confidence", type=float, default=MIN_CONFIDENCE, metavar="FRACTION",
@@ -456,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        return run(args.audio, args.srt, args.cuts, args.out, args.window_start, args.min_confidence)
+        return run(args.audio, args.srt, args.cuts, args.out, args.window_start, args.min_confidence, args.video)
     except FinderError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

@@ -6,17 +6,19 @@ Weekly caption upload (headless): fetch -> shift -> upload.
   3. upload_captions.py          uploads the shifted SRT as the video's English track
 
 Stops at the first step that exits non-zero and exits with that step's code
-(3 = sermon/m4a/SRT not on the site yet, so a scheduler can retry later).
+(3 = sermon/m4a/SRT not on the site yet, or short video not on YouTube yet, so a scheduler can retry later).
 Everything, including each step's progress output, goes to downloads\weekly_YYYYMMDD.log.
 
 Usage:
     powershell -ExecutionPolicy Bypass -File weekly_upload.ps1                  # today's sermon
     powershell -ExecutionPolicy Bypass -File weekly_upload.ps1 -Date 20261004
     powershell -ExecutionPolicy Bypass -File weekly_upload.ps1 -DryRun          # don't touch YouTube
+    powershell -ExecutionPolicy Bypass -File weekly_upload.ps1 -Video <url>     # skip the title search
 #>
 param(
     [ValidatePattern('^\d{8}$')]
     [string]$Date = (Get-Date -Format 'yyyyMMdd'),
+    [string]$Video,
     [switch]$DryRun
 )
 
@@ -70,7 +72,9 @@ Write-Log "srt: $srt"
 
 # 2. Shift onto the short video; stdout has 'URL:' and 'Cuts:' lines
 $shifted = [IO.Path]::ChangeExtension($srt, $null).TrimEnd('.') + '_shifted.srt'
-$shiftOut = Invoke-Step 'shift' @('shift_srt.py', $m4a, $srt, '--cuts', 'auto', '--out', $shifted)
+$shiftArgs = @('shift_srt.py', $m4a, $srt, '--cuts', 'auto', '--out', $shifted)
+if ($Video) { $shiftArgs += '--video', $Video }
+$shiftOut = Invoke-Step 'shift' $shiftArgs
 foreach ($l in $shiftOut) { if ($l -match '^(Video|URL|Cuts):') { Write-Log $l } }
 $url = ($shiftOut | Where-Object { $_ -match '^URL:\s*(\S+)' } | Select-Object -First 1) -replace '^URL:\s*', ''
 if (-not $url) { Write-Log 'shift_srt.py did not report a video URL. Stopping.'; exit 2 }
